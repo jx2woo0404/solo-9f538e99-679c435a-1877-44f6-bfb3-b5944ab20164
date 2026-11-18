@@ -32,6 +32,7 @@ services:
     environment:
       PG_DSN: "host=postgres port=5432 dbname=postgres user=postgres password=postgres"
       SQLITE_PATH: "/data/history.db"
+      ROLLOUT_SQLITE_PATH: "/data/rollouts.db"
       REPLICATION_SLOT: "artifacts_history_slot"
       SOURCE_TABLE: "artifacts"
       WEB_PORT: "8000"

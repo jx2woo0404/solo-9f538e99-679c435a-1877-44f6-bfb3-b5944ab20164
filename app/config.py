@@ -27,8 +27,17 @@ class Settings:
     inflight_hook_no: int = int(_env("TEST_INFLIGHT_ARTIFACT_NO", "0"))
     inflight_hook_sleep_s: float = float(_env("TEST_INFLIGHT_SLEEP_S", "3"))
 
+    # 测试钩子：每条逻辑消息处理前额外等待的毫秒数，用于确定性制造
+    # 「源库已提交、捕获尚未追平」的滞后窗口。生产保持 0（关闭）。
+    capture_pause_ms: int = int(_env("TEST_CAPTURE_PAUSE_MS", "0"))
+
     # ---- 本地历史库 SQLite ----
     sqlite_path: str = _env("SQLITE_PATH", "/tmp/capture/history.db")
+
+    # ---- 上线执行进度库（独立 SQLite，不与仅增捕获历史混用）----
+    rollout_sqlite_path: str = _env(
+        "ROLLOUT_SQLITE_PATH", "/tmp/capture/rollouts.db"
+    )
 
     # ---- 复制流参数 ----
     status_interval_s: int = int(_env("REPL_STATUS_INTERVAL_S", "5"))

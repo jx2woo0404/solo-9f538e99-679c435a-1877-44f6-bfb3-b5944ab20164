@@ -211,6 +211,11 @@ class CaptureWorker:
         if self._stop.is_set():
             raise psycopg2.OperationalError("shutting down")
 
+        # 测试钩子：放慢捕获消费，确定性制造源库已提交而历史未追平的滞后窗口。
+        # 不发送任何 feedback，槽位与已落盘位置的不变量仍然成立。
+        if self._settings.capture_pause_ms:
+            self._stop.wait(self._settings.capture_pause_ms / 1000.0)
+
         if msg.data_start == 0:  # Primary keepalive 消息无载荷
             # 不主动确认：只随已落盘事务推进，绝不确认尚未落盘的更改
             return

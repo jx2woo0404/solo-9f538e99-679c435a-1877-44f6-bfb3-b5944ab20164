@@ -8,7 +8,11 @@ REPO=$PWD
 
 # ------------------------------------------------------------- 环境定位
 PGBIN=${PGBIN:-/tmp/pgdeb/extracted/usr/lib/postgresql/15/bin}
-PGCLIENT=${PGCLIENT:-/tmp/pgdeb/client/usr/lib/postgresql/15/bin}
+PGCLIENT=${PGCLIENT:-/tmp/pgdeb/extracted/usr/lib/postgresql/15/bin}
+# 便携解包的 PG 依赖库（libLLVM/libldap 等）；系统已装时该目录可不存在
+if [ -d /tmp/pgdeb/extracted/usr/lib/x86_64-linux-gnu ]; then
+  export LD_LIBRARY_PATH="/tmp/pgdeb/extracted/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+fi
 export PATH="$PGCLIENT:$PGBIN:$PATH"
 PGDATA=${PGDATA:-/tmp/selftest-pgdata}
 PGPORT=55433
@@ -40,7 +44,8 @@ start_app(){ # start_app <sqlite_dir> [init_sleep_ms]
     sleep 0.5
   done
   mkdir -p "$dir"
-  PG_DSN="$DSN" SQLITE_PATH="$dir/history.db" CAPTURE_INIT_SLEEP_MS="$sleep_ms" \
+  PG_DSN="$DSN" SQLITE_PATH="$dir/history.db" ROLLOUT_SQLITE_PATH="$dir/rollouts.db" \
+    CAPTURE_INIT_SLEEP_MS="$sleep_ms" \
     setsid nohup python3 -m uvicorn app.main:app --host 127.0.0.1 \
     --port "$APPPORT" > /tmp/selftest-app.log 2>&1 < /dev/null &
   local new_pid=$!
@@ -153,7 +158,7 @@ start_app_hook(){
     sleep 0.5
   done
   mkdir -p "$SQLDIR"
-  PG_DSN="$DSN" SQLITE_PATH="$SQLDIR/history.db" \
+  PG_DSN="$DSN" SQLITE_PATH="$SQLDIR/history.db" ROLLOUT_SQLITE_PATH="$SQLDIR/rollouts.db" \
     TEST_INFLIGHT_ARTIFACT_NO=2001 TEST_INFLIGHT_SLEEP_S=3 \
     setsid nohup python3 -m uvicorn app.main:app --host 127.0.0.1 \
     --port "$APPPORT" > /tmp/selftest-app.log 2>&1 < /dev/null &
@@ -273,6 +278,272 @@ check "$(api /api/history/1001 | jq '[.history[]|select(.version=="9.9.9")]|leng
 echo "=== 7. 两侧持久化 ==="
 [ -f "$SQLDIR/history.db" ] && ok "SQLite 历史库落盘: $SQLDIR/history.db" || bad "SQLite 未落盘"
 [ -d "$PGDATA/pg_wal" ] && ok "PostgreSQL 数据目录持久化: $PGDATA" || bad "PG 数据目录缺失"
+
+# ============================================================
+# 8. 逐步上线：规划、原子步骤、并发改动中止、重试幂等、捕获滞后
+# 专用制品 5001..5004，版本状态完全由本节控制，不受前序用例污染
+# ============================================================
+echo "=== 8. 逐步上线全链路 ==="
+ROSHA1="1111111111111111111111111111111111111111111111111111111111111111"
+ROSHA2="2222222222222222222222222222222222222222222222222222222222222222"
+ROSHA3="3333333333333333333333333333333333333333333333333333333333333333"
+ROSHA4="4444444444444444444444444444444444444444444444444444444444444444"
+seed_fixture(){ # seed_fixture <no> <version> <sha>
+  psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+    "insert into artifacts values ($1,'rollout-svc-$1','$2','$3')
+     on conflict (artifact_no) do update set version=excluded.version,
+       service_name=excluded.service_name, sha256=excluded.sha256" >/dev/null
+}
+seed_fixture 5001 "1.0.0" "$ROSHA1"
+seed_fixture 5002 "1.0.0" "$ROSHA2"
+seed_fixture 5003 "1.0.0" "$ROSHA3"
+seed_fixture 5004 "1.0.0" "$ROSHA4"
+# 等捕获追平，选最新已捕获提交点作为上线起始目录
+for _ in $(seq 1 40); do
+  lag=$(api /api/capture/lag | jq -r .lagging)
+  [ "$lag" = "false" ] && break
+  sleep 0.5
+done
+check "$lag" "false" "上线前捕获与源库同步（无滞后）"
+POINT=$(api /api/points | jq -r '.points[-1].lsn')
+[ -n "$POINT" ] && ok "选定起始提交点: $POINT" || bad "缺少起始提交点"
+
+# 8.1 依赖约束决定上线顺序：5001 依赖 5002，必须先升 5002
+echo "--- 8.1 规划：依赖强制顺序 ---"
+PLAN=$(curl -s -X POST "$BASE/api/rollouts/plan" -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT\",
+  \"targets\":[
+    {\"artifact_no\":5001,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA1\"},
+    {\"artifact_no\":5002,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA2\"}
+  ],
+  \"dependencies\":[{\"artifact_no\":5001,\"depends_on\":5002,\"pairs\":[
+    [\"1.0.0\",\"1.0.0\"],[\"2.0.0\",\"1.0.0\"],[\"2.0.0\",\"2.0.0\"]
+  ]}]
+}")
+check "$(echo "$PLAN" | jq -r .safe)" "true" "存在安全上线顺序"
+check "$(echo "$PLAN" | jq -r '.order|join(",")')" "5002,5001" "规划顺序为先依赖方 5002 后发起方 5001"
+check "$(echo "$PLAN" | jq '.steps|length')" "2" "规划共 2 步"
+# 未声明依赖的制品不受限制：5003 单独升级可任意规划
+PLAN_FREE=$(curl -s -X POST "$BASE/api/rollouts/plan" -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT\",
+  \"targets\":[{\"artifact_no\":5003,\"target_version\":\"9.0.0\",\"sha256\":\"$ROSHA3\"}],
+  \"dependencies\":[]
+}")
+check "$(echo "$PLAN_FREE" | jq -r .safe)" "true" "未声明依赖的制品不受限制"
+
+# 8.2 无安全顺序时禁止发起（409）：中间状态必经过不兼容组合
+echo "--- 8.2 无安全顺序禁止发起 ---"
+code=$(curl -s -o /tmp/ro-noplan.json -w '%{http_code}' -X POST "$BASE/api/rollouts" \
+  -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT\",
+  \"targets\":[
+    {\"artifact_no\":5001,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA1\"},
+    {\"artifact_no\":5002,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA2\"}
+  ],
+  \"dependencies\":[{\"artifact_no\":5001,\"depends_on\":5002,\"pairs\":[
+    [\"1.0.0\",\"1.0.0\"],[\"2.0.0\",\"2.0.0\"]
+  ]}]
+}")
+check "$code" "409" "无安全顺序时创建执行号被拒绝（409）"
+check "$(jq -r '.detail.message' /tmp/ro-noplan.json)" "无安全上线顺序，禁止发起" "拒绝原因明确"
+code=$(curl -s -o /tmp/ro-plan409.json -w '%{http_code}' -X POST "$BASE/api/rollouts/plan" \
+  -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT\",
+  \"targets\":[
+    {\"artifact_no\":5001,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA1\"},
+    {\"artifact_no\":5002,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA2\"}
+  ],
+  \"dependencies\":[{\"artifact_no\":5001,\"depends_on\":5002,\"pairs\":[
+    [\"1.0.0\",\"1.0.0\"],[\"2.0.0\",\"2.0.0\"]
+  ]}]
+}")
+check "$code" "409" "规划接口对无安全顺序返回 409"
+check "$(jq -r .safe /tmp/ro-plan409.json)" "false" "规划结果 safe=false"
+# 输入校验：超过 4 件、未知制品、非法 sha
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/rollouts/plan" \
+  -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT\",
+  \"targets\":[
+    {\"artifact_no\":5001,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA1\"},
+    {\"artifact_no\":5002,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA2\"},
+    {\"artifact_no\":5003,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA3\"},
+    {\"artifact_no\":5004,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA4\"},
+    {\"artifact_no\":1003,\"target_version\":\"2.0.0\",\"sha256\":\"$SHA64\"}
+  ],
+  \"dependencies\":[]}")
+check "$code" "422" "超过 4 件制品被 pydantic 拒绝"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/rollouts" \
+  -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT\",
+  \"targets\":[{\"artifact_no\":999999,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA1\"}],
+  \"dependencies\":[]}")
+check "$code" "400" "起始目录不存在的制品被拒绝"
+
+# 8.3 创建执行号并逐步提交
+echo "--- 8.3 创建执行号与逐步原子提交 ---"
+RO=$(curl -s -X POST "$BASE/api/rollouts" -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT\",
+  \"targets\":[
+    {\"artifact_no\":5001,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA1\"},
+    {\"artifact_no\":5002,\"target_version\":\"2.0.0\",\"sha256\":\"$ROSHA2\"}
+  ],
+  \"dependencies\":[{\"artifact_no\":5001,\"depends_on\":5002,\"pairs\":[
+    [\"1.0.0\",\"1.0.0\"],[\"2.0.0\",\"1.0.0\"],[\"2.0.0\",\"2.0.0\"]
+  ]}]
+}")
+EID=$(echo "$RO" | jq -r .execution_id)
+[ "${EID#RO-}" != "$EID" ] && ok "执行号已生成: $EID" || bad "执行号格式异常: $EID"
+check "$(echo "$RO" | jq -r .status)" "ACTIVE" "新执行号状态 ACTIVE"
+check "$(echo "$RO" | jq -r '.steps|length')" "2" "执行号含 2 个 PENDING 步骤"
+# 跳步提交应被拒
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/rollouts/$EID/steps" \
+  -H 'Content-Type: application/json' -d '{"step_no":2}')
+check "$code" "409" "跳过第 1 步直接提交第 2 步被拒绝"
+# 提交第 1 步
+S1=$(curl -s -X POST "$BASE/api/rollouts/$EID/steps" -H 'Content-Type: application/json' -d '{"step_no":1}')
+check "$(echo "$S1" | jq -r .step_result.applied)" "true" "第 1 步源库原子提交"
+check "$(echo "$S1" | jq -r .rollout.status)" "ACTIVE" "第 1 步后执行号仍 ACTIVE"
+check "$(psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+  "select version||'/'||sha256 from artifacts where artifact_no=5002")" \
+  "2.0.0/$ROSHA2" "源库 5002 已更新为目标版本与 SHA"
+# 已完成步骤重复提交：回已有结果，不重复执行
+S1R=$(curl -s -X POST "$BASE/api/rollouts/$EID/steps" -H 'Content-Type: application/json' -d '{"step_no":1}')
+check "$(echo "$S1R" | jq -r .idempotent_replay)" "true" "已完成步骤重试走幂等回放"
+check "$(echo "$S1R" | jq -r .step_result.applied)" "true" "幂等回放返回既有结果"
+check "$(echo "$S1R" | jq -r .step_result.source_xid)" \
+  "$(echo "$S1" | jq -r .step_result.source_xid)" "重试返回同一源事务 xid（未重复 UPDATE）"
+# 提交第 2 步，整体完成
+S2=$(curl -s -X POST "$BASE/api/rollouts/$EID/steps" -H 'Content-Type: application/json' -d '{"step_no":2}')
+check "$(echo "$S2" | jq -r .rollout.status)" "DONE" "第 2 步后执行号 DONE"
+check "$(echo "$S2" | jq -r '.rollout.remaining_steps|length')" "0" "无剩余步骤"
+check "$(psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+  "select version from artifacts where artifact_no=5001")" "2.0.0" "源库 5001 已更新"
+# DONE 后再提交同一步：幂等回放已有结果（不重复执行）；错误步骤号才拒绝
+code=$(curl -s -o /tmp/ro-done-replay.json -w '%{http_code}' -X POST \
+  "$BASE/api/rollouts/$EID/steps" -H 'Content-Type: application/json' -d '{"step_no":2}')
+check "$code" "200" "DONE 后重试同一步幂等返回已有结果"
+check "$(jq -r .idempotent_replay /tmp/ro-done-replay.json)" "true" "DONE 后回放标记为幂等"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/rollouts/$EID/steps" \
+  -H 'Content-Type: application/json' -d '{"step_no":9}')
+check "$code" "409" "DONE 执行号对不存在的步骤号拒绝（409）"
+
+# 8.4 响应丢失重试：源库已生效但进度未登记，重试只补登、不覆盖
+echo "--- 8.4 源库已生效后的重试幂等（模拟响应丢失）---"
+for _ in $(seq 1 40); do
+  [ "$(api /api/capture/lag | jq -r .lagging)" = "false" ] && break
+  sleep 0.5
+done
+POINT2=$(api /api/points | jq -r '.points[-1].lsn')
+RO2=$(curl -s -X POST "$BASE/api/rollouts" -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT2\",
+  \"targets\":[
+    {\"artifact_no\":5003,\"target_version\":\"3.0.0\",\"sha256\":\"$ROSHA3\"}
+  ],
+  \"dependencies\":[]
+}")
+EID2=$(echo "$RO2" | jq -r .execution_id)
+# 直接用 SQL 把源库改成该步目标值，模拟「源事务已提交、网页响应丢失、进度未写」
+psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+  "update artifacts set version='3.0.0', sha256='$ROSHA3' where artifact_no=5003" >/dev/null
+RETRY=$(curl -s -X POST "$BASE/api/rollouts/$EID2/steps" -H 'Content-Type: application/json' -d '{"step_no":1}')
+check "$(echo "$RETRY" | jq -r .step_result.applied)" "false" "重试识别为该步此前已生效，不重复 UPDATE"
+check "$(echo "$RETRY" | jq -r .rollout.status)" "DONE" "重试补登后执行号 DONE"
+check "$(echo "$RETRY" | jq -r .step_result.message)" \
+  "该步此前已在源库生效，本次为重试补登" "返回信息标明为重试补登"
+check "$(psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+  "select version||'/'||sha256 from artifacts where artifact_no=5003")" \
+  "3.0.0/$ROSHA3" "现值未被覆盖"
+
+# 8.5 外部改动目录 → 下一步核对失败，中止并保留已提交步骤
+echo "--- 8.5 普通 SQL/其他网页操作改动目录，上线安全中止（不覆盖现值）---"
+for _ in $(seq 1 40); do
+  [ "$(api /api/capture/lag | jq -r .lagging)" = "false" ] && break
+  sleep 0.5
+done
+POINT3=$(api /api/points | jq -r '.points[-1].lsn')
+RO3=$(curl -s -X POST "$BASE/api/rollouts" -H 'Content-Type: application/json' -d "{
+  \"point\":\"$POINT3\",
+  \"targets\":[
+    {\"artifact_no\":5002,\"target_version\":\"4.0.0\",\"sha256\":\"$ROSHA2\"},
+    {\"artifact_no\":5001,\"target_version\":\"4.0.0\",\"sha256\":\"$ROSHA1\"}
+  ],
+  \"dependencies\":[{\"artifact_no\":5001,\"depends_on\":5002,\"pairs\":[
+    [\"2.0.0\",\"2.0.0\"],[\"4.0.0\",\"2.0.0\"],[\"4.0.0\",\"4.0.0\"]
+  ]}]
+}")
+EID3=$(echo "$RO3" | jq -r .execution_id)
+check "$(echo "$RO3" | jq -r '.order|join(",")')" "5002,5001" "第二个执行号规划顺序正确"
+# 第 1 步正常提交
+curl -s -X POST "$BASE/api/rollouts/$EID3/steps" -H 'Content-Type: application/json' -d '{"step_no":1}' >/dev/null
+check "$(psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+  "select version from artifacts where artifact_no=5002")" "4.0.0" "第 1 步已把 5002 升到 4.0.0"
+# 外部用普通 SQL 改动相关制品（模拟其他网页操作/手工变更）
+psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+  "update artifacts set version='9.9.9-external' where artifact_no=5002" >/dev/null
+code=$(curl -s -o /tmp/ro-abort.json -w '%{http_code}' -X POST \
+  "$BASE/api/rollouts/$EID3/steps" -H 'Content-Type: application/json' -d '{"step_no":2}')
+check "$code" "409" "外部改动后下一步提交被拒绝（409）"
+AB=$(api "/api/rollouts/$EID3")
+check "$(echo "$AB" | jq -r .status)" "ABORTED" "执行号标记为 ABORTED"
+check "$(echo "$AB" | jq -r '.completed_steps|join(",")')" "1" "已提交的第 1 步保留"
+check "$(echo "$AB" | jq -r '.remaining_steps|join(",")')" "2" "剩余步骤标明为第 2 步"
+check "$(psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+  "select version from artifacts where artifact_no=5002")" "9.9.9-external" "外部现值未被覆盖"
+# 中止后再提交仍被拒绝
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/rollouts/$EID3/steps" \
+  -H 'Content-Type: application/json' -d '{"step_no":2}')
+check "$code" "409" "ABORTED 执行号拒绝继续提交"
+# 未知执行号 404
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/rollouts/RO-does-not-exist")
+check "$code" "404" "未知执行号返回 404"
+
+# 8.6 捕获滞后：用捕获暂停钩子确定性制造「已提交、未捕获」窗口
+echo "--- 8.6 捕获滞后分开展示（未捕获更新不写入历史）---"
+stop_app
+start_app_paused(){ # 以放慢捕获的方式重启应用，制造确定性滞后窗口
+  stop_app
+  for _ in $(seq 1 20); do
+    curl -s -m 1 "http://127.0.0.1:$APPPORT/api/progress" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  mkdir -p "$SQLDIR"
+  PG_DSN="$DSN" SQLITE_PATH="$SQLDIR/history.db" ROLLOUT_SQLITE_PATH="$SQLDIR/rollouts.db" \
+    TEST_CAPTURE_PAUSE_MS=900 \
+    setsid nohup python3 -m uvicorn app.main:app --host 127.0.0.1 \
+    --port "$APPPORT" > /tmp/selftest-app.log 2>&1 < /dev/null &
+  echo $! > /tmp/selftest-app.pid
+  _wait_app_ready $!
+}
+start_app_paused
+wait_phase STREAMING 20 || bad "滞后场景应用重启后未恢复 STREAMING"
+# 此刻起每条逻辑消息处理前暂停 0.9s；写入后立即查询，必然落在滞后窗口内
+psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc \
+  "insert into artifacts values (5005,'lag-demo','1.0.0','$SHA64')
+   on conflict do nothing" >/dev/null
+# 立即检查（不轮询等待，避免错过窗口）
+LAG=$(api /api/capture/lag)
+check "$(echo "$LAG" | jq -r .lagging)" "true" "滞后接口识别到未捕获更新（确定性暂停窗口）"
+check "$(echo "$LAG" | jq -r '[.source_directory[]|select(.artifact_no==5005)]|length')" \
+  "1" "未捕获更新出现在源目录侧"
+check "$(echo "$LAG" | jq -r '[.captured_directory_at_tip[]|select(.artifact_no==5005)]|length')" \
+  "0" "未捕获更新没有被写进已捕获历史"
+TIPLSN=$(echo "$LAG" | jq -r .captured_tip_lsn)
+check "$(api "/api/directory?point=$TIPLSN" | jq -r '[.artifacts[]|select(.artifact_no==5005)]|length')" \
+  "0" "已捕获提交点回看不含未捕获行"
+# 等捕获追平后，该行才进入历史
+for _ in $(seq 1 40); do
+  [ "$(api /api/capture/lag | jq -r .lagging)" = "false" ] && break
+  sleep 0.5
+done
+check "$(api /api/capture/lag | jq -r '[.captured_directory_at_tip[]|select(.artifact_no==5005)]|length')" \
+  "1" "捕获追平后该行才进入已捕获历史"
+# 恢复正常捕获速度，避免影响后续
+stop_app
+start_app "$SQLDIR"
+wait_phase STREAMING 20 || true
+
+# 8.7 进度库持久化文件存在
+[ -f "$SQLDIR/rollouts.db" ] && ok "上线进度库落盘: $SQLDIR/rollouts.db" || bad "进度库未落盘"
 
 echo
 echo "================ 自测结果: $PASS passed / $FAIL failed ================"

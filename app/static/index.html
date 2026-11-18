@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>制品目录历史查询</title>
+<title>制品目录历史与逐步上线</title>
 <style>
-  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; }
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; --blue:#0969da; }
   * { box-sizing: border-box; }
   body { font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin:0; color:#1f2328; }
   header { background:#24292f; color:#fff; padding:14px 24px; }
@@ -21,14 +21,19 @@
   code { background:var(--bg); padding:1px 5px; border-radius:4px; }
   input, select { width:100%; padding:5px 8px; border:1px solid var(--bd); border-radius:6px; font:inherit; }
   button { padding:6px 14px; border:1px solid var(--bd); border-radius:6px; background:var(--bg); cursor:pointer; font:inherit; }
-  button.primary { background:#0969da; color:#fff; border-color:#0969da; }
+  button.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
   button.danger { color:var(--err); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
   .row { display:grid; grid-template-columns:repeat(4, 1fr) auto; gap:8px; margin-bottom:8px; align-items:end; }
   .kv { display:grid; grid-template-columns: 160px 1fr; gap:4px 12px; font-size:13px; }
   .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
   .badge.STREAMING { background:#dafbe1; color:var(--ok); }
   .badge.INITIALIZING { background:#fff8c5; color:var(--warn); }
   .badge.ERROR { background:#ffebe9; color:var(--err); }
+  .badge.ACTIVE { background:#ddf4ff; color:var(--blue); }
+  .badge.DONE { background:#dafbe1; color:var(--ok); }
+  .badge.ABORTED { background:#ffebe9; color:var(--err); }
+  .badge.PENDING { background:var(--bg); color:#656d76; border:1px solid var(--bd); }
   .muted { color:#656d76; font-size:12px; }
   .msg { margin-top:8px; font-size:13px; white-space:pre-wrap; }
   .msg.ok { color:var(--ok); } .msg.err { color:var(--err); }
@@ -37,13 +42,19 @@
   .tag { font-size:11px; padding:1px 6px; border-radius:4px; background:var(--bg); border:1px solid var(--bd); }
   .tag.DELETE { color:var(--err); border-color:var(--err); }
   .tag.INSERT, .tag.BASELINE { color:var(--ok); border-color:var(--ok); }
-  .tag.UPDATE { color:#0969da; border-color:#0969da; }
+  .tag.UPDATE { color:var(--blue); border-color:var(--blue); }
+  .tgrid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .tgrid h3 { font-size:13px; margin:4px 0; }
+  .lag-yes { color:var(--warn); font-weight:700; }
+  .lag-no { color:var(--ok); font-weight:700; }
+  .trow { display:grid; grid-template-columns:repeat(3,1fr) 46px 40px; gap:6px; margin-bottom:6px; align-items:center; }
+  .drow { display:grid; grid-template-columns:1fr 1fr repeat(2,1fr) 40px; gap:6px; margin-bottom:6px; align-items:center; }
 </style>
 </head>
 <body>
 <header>
-  <h1>制品目录历史查询（PostgreSQL 逻辑复制 → SQLite 仅增日志）</h1>
-  <div class="sub">先落盘、后确认槽位 · 多行事务整体可见 · 删除后重用编号保留旧历史</div>
+  <h1>制品目录历史查询与逐步上线（PostgreSQL 逻辑复制 → SQLite 仅增日志）</h1>
+  <div class="sub">先落盘、后确认槽位 · 每步源库核对后原子提交 · 无安全顺序禁止发起 · 重试同一步只回已有结果</div>
 </header>
 <main>
   <section class="card">
@@ -60,32 +71,74 @@
       <button onclick="addOp('delete')">+ 删除</button>
       <button class="primary" onclick="submitOps()">整组提交</button>
     </div>
-    <div class="muted" style="margin-top:6px;">sha256 需 64 位十六进制；任一操作失败整组回滚。</div>
+    <div class="muted" style="margin-top:6px;">sha256 需 64 位十六进制；任一操作失败整组回滚。普通 SQL/本面板的改动都会让进行中的上线在下一步核对时中止。</div>
     <div class="msg" id="ops-msg"></div>
   </section>
 
   <section class="card full">
-    <h2>③ 选择提交点查看旧值（点击一行 = 查看该点整目录）</h2>
+    <h2>③ 捕获滞后对照：源目录（源 PostgreSQL 实时）vs 已捕获历史（SQLite 仅增日志）</h2>
+    <div id="lag-head" class="muted">加载中…</div>
+    <div class="tgrid" style="margin-top:8px;">
+      <div><h3>源目录（实时，可能含尚未捕获的更新）</h3><div id="src-dir"></div></div>
+      <div><h3>已捕获历史末端目录（未捕获的更新不会出现在这里）</h3><div id="cap-dir"></div></div>
+    </div>
+  </section>
+
+  <section class="card full">
+    <h2>④ 选择已捕获提交点查看旧值（点击一行 = 选为上线起始目录）</h2>
     <table>
-      <thead><tr><th>类型</th><th>提交点 LSN</th><th>源事务 xid</th><th>提交时间</th><th>变更行数</th></tr></thead>
-      <tbody id="points"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody>
+      <thead><tr><th>类型</th><th>提交点 LSN</th><th>源事务 xid</th><th>提交时间</th><th>变更行数</th><th></th></tr></thead>
+      <tbody id="points"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
     </table>
     <div id="dir-wrap" style="margin-top:14px;"></div>
   </section>
 
   <section class="card full">
-    <h2>④ 单编号完整历史（含删除/重用）</h2>
+    <h2>⑤ 单编号完整历史（含删除/重用）</h2>
     <div style="display:flex; gap:8px; max-width:420px;">
       <input id="hist-no" type="number" min="1" placeholder="制品编号，如 1001">
       <button onclick="loadHistory()">查询</button>
     </div>
     <div id="hist-wrap" style="margin-top:10px;"></div>
   </section>
+
+  <section class="card full">
+    <h2>⑥ 逐步上线编排（至多 4 件制品；只有列出的依赖版本对可共存）</h2>
+    <div class="muted" style="margin-bottom:8px;">
+      起始提交点：<code id="plan-point" class="lag-yes">未选择（请在 ④ 中点击一个已捕获提交点）</code>
+    </div>
+    <h3 style="font-size:13px;">目标制品（版本 + SHA-256）</h3>
+    <div id="targets"></div>
+    <button onclick="addTarget()">+ 添加目标制品（最多 4 件）</button>
+    <h3 style="font-size:13px;margin-top:12px;">依赖兼容版本对（未声明依赖的制品不受限制）</h3>
+    <div class="drow muted">
+      <div>发起制品编号</div><div>依赖制品编号</div><div>依赖方版本</div><div>发起方版本</div><div></div>
+    </div>
+    <div id="deps"></div>
+    <button onclick="addDep()">+ 添加兼容版本对</button>
+    <div style="display:flex; gap:8px; margin-top:12px;">
+      <button onclick="planRollout()">计算兼容上线顺序</button>
+      <button class="primary" onclick="createRollout()">确认并生成执行号</button>
+    </div>
+    <div class="msg" id="plan-msg"></div>
+    <div id="plan-result" style="margin-top:10px;"></div>
+  </section>
+
+  <section class="card full">
+    <h2>⑦ 执行号与逐步提交</h2>
+    <div style="display:flex; gap:8px; max-width:520px;">
+      <input id="ro-id" placeholder="执行号，如 RO-20261118-…">
+      <button onclick="loadRollout()">载入执行号</button>
+    </div>
+    <div id="ro-wrap" style="margin-top:10px;"></div>
+  </section>
 </main>
 
 <script>
 const SHA = '0'.repeat(64);
 let pointsCache = [];
+let selectedPoint = null;
+let planCache = null;
 
 function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function setMsg(id, text, cls=''){ const el=document.getElementById(id); el.textContent=text; el.className='msg '+cls; }
@@ -93,8 +146,18 @@ function setMsg(id, text, cls=''){ const el=document.getElementById(id); el.text
 async function getJSON(url, opts){
   const r = await fetch(url, opts);
   const body = await r.json().catch(()=>({}));
-  if (!r.ok) throw Object.assign(new Error(body.detail?.message || body.detail || r.statusText), {status:r.status, body});
+  if (!r.ok) {
+    const detail = body.detail;
+    const msg = typeof detail === 'string' ? detail : (detail?.message ? detail.message + (detail.reason ? '：'+detail.reason : '') : r.statusText);
+    throw Object.assign(new Error(msg), {status:r.status, body});
+  }
   return body;
+}
+function dirTable(rows){
+  if (!rows.length) return '<div class="muted">空目录</div>';
+  return `<table><thead><tr><th>编号</th><th>服务名</th><th>版本</th><th>SHA-256</th></tr></thead><tbody>`
+    + rows.map(a=>`<tr><td>${a.artifact_no}</td><td>${esc(a.service_name)}</td><td>${esc(a.version)}</td><td><code>${esc(a.sha256.slice(0,16))}…</code></td></tr>`).join('')
+    + '</tbody></table>';
 }
 
 // ---------------------------------------------------------------- 进度
@@ -131,11 +194,7 @@ function opRow(type){
     <button class="danger" onclick="this.parentElement.remove()">×</button></div>`;
 }
 function addOp(type){ document.getElementById('ops').insertAdjacentHTML('beforeend', opRow(type)); }
-function switchType(sel){
-  const row = sel.closest('.row');
-  const type = sel.value;
-  row.outerHTML = opRow(type);
-}
+function switchType(sel){ const row = sel.closest('.row'); row.outerHTML = opRow(sel.value); }
 async function submitOps(){
   const operations = [];
   for (const row of document.querySelectorAll('#ops .row')) {
@@ -158,8 +217,27 @@ async function submitOps(){
     });
     setMsg('ops-msg', `提交成功：新增 ${r.inserted} / 修改 ${r.updated} / 删除 ${r.deleted}`, 'ok');
     document.getElementById('ops').innerHTML='';
-    refreshPoints();
+    refreshPoints(); refreshLag();
   } catch(e){ setMsg('ops-msg', '提交失败（整组已回滚）：'+e.message, 'err'); }
+}
+
+// ------------------------------------------------------------- 捕获滞后
+async function refreshLag(){
+  const head = document.getElementById('lag-head');
+  try {
+    const r = await getJSON('/api/capture/lag');
+    const flag = r.lagging === true
+      ? '<span class="lag-yes">滞后中：源库存在尚未捕获的更新（仅显示在左侧源目录）</span>'
+      : r.lagging === false ? '<span class="lag-no">已同步：源目录与已捕获历史末端一致</span>'
+      : '<span class="muted">状态未知</span>';
+    head.innerHTML = `${flag} · 源 WAL LSN <code>${esc(r.source_wal_lsn ?? '-')}</code>
+      · 已捕获末端 LSN <code>${esc(r.captured_tip_lsn ?? '-')}</code>`;
+    document.getElementById('src-dir').innerHTML = dirTable(r.source_directory);
+    document.getElementById('cap-dir').innerHTML = dirTable(r.captured_directory_at_tip);
+  } catch(e){
+    head.innerHTML = '<span class="msg err">'+esc(e.status===503 ? '初始化未完成，历史暂不开放' : e.message)+'</span>';
+    document.getElementById('src-dir').innerHTML=''; document.getElementById('cap-dir').innerHTML='';
+  }
 }
 
 // ---------------------------------------------------------------- 提交点
@@ -168,30 +246,28 @@ async function refreshPoints(){
   try {
     const r = await getJSON('/api/points');
     pointsCache = r.points;
-    if (!r.points.length) { tb.innerHTML='<tr><td colspan="5" class="muted">暂无提交点</td></tr>'; return; }
+    if (!r.points.length) { tb.innerHTML='<tr><td colspan="6" class="muted">暂无提交点</td></tr>'; return; }
     tb.innerHTML = r.points.map(p => `
-      <tr class="point-row" onclick="viewDirectory('${esc(p.lsn)}')">
+      <tr class="point-row">
         <td><span class="tag ${p.kind}">${esc(p.kind)}</span></td>
         <td><code>${esc(p.lsn)}</code></td>
         <td>${p.xid ?? '—'}</td>
         <td>${esc(p.commit_ts ?? '—')}</td>
         <td>${p.change_count}</td>
+        <td><button onclick="selectPoint('${esc(p.lsn)}')">选为起始目录</button></td>
       </tr>`).join('');
   } catch(e){
-    tb.innerHTML = `<tr><td colspan="5" class="msg err">${esc(e.status===503 ? '初始化未完成，历史暂不开放' : e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="6" class="msg err">${esc(e.status===503 ? '初始化未完成，历史暂不开放' : e.message)}</td></tr>`;
   }
 }
-
-async function viewDirectory(lsn){
+async function selectPoint(lsn){
+  selectedPoint = lsn;
+  document.getElementById('plan-point').textContent = lsn;
   const r = await getJSON('/api/directory?point='+encodeURIComponent(lsn));
-  const rows = r.artifacts;
   document.getElementById('dir-wrap').innerHTML = `
-    <h3 style="font-size:14px;margin:6px 0;">提交点 <code>${esc(lsn)}</code> 的整张目录（${rows.length} 行）</h3>
-    <table><thead><tr><th>制品编号</th><th>服务名</th><th>版本</th><th>SHA-256</th><th>来源</th></tr></thead>
-    <tbody>${rows.map(a=>`<tr><td>${a.artifact_no}</td><td>${esc(a.service_name)}</td>
-      <td>${esc(a.version)}</td><td><code>${esc(a.sha256)}</code></td>
-      <td><span class="tag ${esc(a.change_type)}">${esc(a.change_type)}</span></td></tr>`).join('')
-      || '<tr><td colspan="5" class="muted">该时刻目录为空</td></tr>'}</tbody></table>`;
+    <h3 style="font-size:14px;margin:6px 0;">起始目录（提交点 <code>${esc(lsn)}</code>，${r.artifacts.length} 行）</h3>`
+    + dirTable(r.artifacts);
+  setMsg('plan-msg','已选择起始提交点 '+lsn,'ok');
 }
 
 // ---------------------------------------------------------------- 单编号历史
@@ -212,10 +288,147 @@ async function loadHistory(){
   } catch(e){ wrap.innerHTML='<div class="msg err">'+esc(e.message)+'</div>'; }
 }
 
-addOp('insert');
-refreshProgress(); refreshPoints();
+// ---------------------------------------------------------------- 上线编排
+function targetRow(){
+  return `<div class="trow">
+    <input class="t-no" type="number" min="1" placeholder="制品编号">
+    <input class="t-ver" placeholder="目标版本，如 2.0.0">
+    <input class="t-sha" placeholder="SHA-256（64 hex）">
+    <input class="t-cur" placeholder="起始版本（展示用，可留空）" disabled>
+    <button class="danger" onclick="this.parentElement.remove()">×</button></div>`;
+}
+function addTarget(){
+  if (document.querySelectorAll('#targets .trow').length >= 4) return alert('一次最多 4 件制品');
+  document.getElementById('targets').insertAdjacentHTML('beforeend', targetRow());
+}
+function depRow(){
+  return `<div class="drow">
+    <input class="d-a" type="number" min="1" placeholder="发起制品 A 编号">
+    <input class="d-b" type="number" min="1" placeholder="依赖制品 B 编号">
+    <input class="d-bv" placeholder="B 的版本">
+    <input class="d-av" placeholder="A 的版本（与该 B 版本兼容）">
+    <button class="danger" onclick="this.parentElement.remove()">×</button></div>`;
+}
+function addDep(){ document.getElementById('deps').insertAdjacentHTML('beforeend', depRow()); }
+
+function collectPlanBody(){
+  if (!selectedPoint) throw new Error('请先在 ④ 中选择一个已捕获提交点作为起始目录');
+  const targets = [];
+  for (const row of document.querySelectorAll('#targets .trow')) {
+    const artifact_no = Number(row.querySelector('.t-no').value);
+    const target_version = row.querySelector('.t-ver').value.trim();
+    const sha256 = row.querySelector('.t-sha').value.trim();
+    if (!artifact_no || !target_version) throw new Error('每个目标都要填编号和目标版本');
+    if (!/^[0-9a-fA-F]{64}$/.test(sha256)) throw new Error('sha256 必须是 64 位十六进制');
+    targets.push({artifact_no, target_version, sha256});
+  }
+  if (!targets.length) throw new Error('请至少添加 1 件目标制品');
+  const depMap = new Map();
+  for (const row of document.querySelectorAll('#deps .drow')) {
+    const a = Number(row.querySelector('.d-a').value);
+    const b = Number(row.querySelector('.d-b').value);
+    const bv = row.querySelector('.d-bv').value.trim();
+    const av = row.querySelector('.d-av').value.trim();
+    if (!a || !b || !bv || !av) throw new Error('依赖版本对四列都必须填写');
+    const key = a+'->'+b;
+    if (!depMap.has(key)) depMap.set(key, {artifact_no:a, depends_on:b, pairs:[]});
+    depMap.get(key).pairs.push([bv, av]);
+  }
+  return {point: selectedPoint, targets, dependencies:[...depMap.values()]};
+}
+
+function renderPlan(r){
+  planCache = r;
+  if (r.safe === false) {
+    document.getElementById('plan-result').innerHTML =
+      '<div class="msg err">无安全上线顺序，禁止发起：'+esc(r.reason)+'</div>';
+    return;
+  }
+  document.getElementById('plan-result').innerHTML = `
+    <h3 style="font-size:14px;">兼容上线顺序（每一步后所有依赖版本对均满足）</h3>
+    <table><thead><tr><th>步骤</th><th>制品编号</th><th>目标版本</th><th>SHA-256</th></tr></thead><tbody>
+    ${r.steps.map(s=>`<tr><td>${s.step_no}</td><td>${s.artifact_no}</td><td>${esc(s.target_version)}</td>
+      <td><code>${esc(s.sha256.slice(0,16))}…</code></td></tr>`).join('')}
+    </tbody></table>
+    <div class="muted" style="margin-top:6px;">顺序：${r.order.join(' → ')}（共 ${r.steps.length} 步）</div>`;
+}
+
+async function planRollout(){
+  let body;
+  try { body = collectPlanBody(); } catch(e){ return setMsg('plan-msg', e.message, 'err'); }
+  try {
+    setMsg('plan-msg','规划计算中…','');
+    const r = await getJSON('/api/rollouts/plan', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+    });
+    setMsg('plan-msg','规划完成','ok'); renderPlan(r);
+  } catch(e){
+    if (e.status === 409 && e.body?.safe === false) { setMsg('plan-msg','无安全顺序，已禁止发起','err'); renderPlan(e.body); }
+    else setMsg('plan-msg','规划失败：'+e.message,'err');
+  }
+}
+
+async function createRollout(){
+  let body;
+  try { body = collectPlanBody(); } catch(e){ return setMsg('plan-msg', e.message, 'err'); }
+  try {
+    const r = await getJSON('/api/rollouts', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+    });
+    setMsg('plan-msg','执行号已生成：'+r.execution_id,'ok');
+    document.getElementById('ro-id').value = r.execution_id;
+    renderRollout(r);
+  } catch(e){ setMsg('plan-msg','发起失败：'+e.message,'err'); }
+}
+
+// ---------------------------------------------------------------- 执行号
+function renderRollout(r){
+  const wrap = document.getElementById('ro-wrap');
+  const next = r.remaining_steps[0];
+  wrap.innerHTML = `
+    <div class="kv">
+      <div>执行号</div><div><code>${esc(r.execution_id)}</code></div>
+      <div>状态</div><div><span class="badge ${esc(r.status)}">${esc(r.status)}</span></div>
+      <div>起始提交点</div><div><code>${esc(r.point_lsn)}</code></div>
+      <div>计划顺序</div><div>${r.order.join(' → ')}</div>
+      <div>已完成步骤</div><div>${r.completed_steps.length ? r.completed_steps.join(', ') : '无'}</div>
+      <div>剩余步骤</div><div>${r.remaining_steps.length ? r.remaining_steps.join(', ') : '无'}</div>
+      ${r.abort_reason ? `<div>中止原因</div><div style="color:var(--err)">${esc(r.abort_reason)}</div>` : ''}
+    </div>
+    <table style="margin-top:10px;"><thead><tr><th>步骤</th><th>制品</th><th>目标版本</th><th>状态</th><th>结果</th><th>操作</th></tr></thead><tbody>
+    ${r.steps.map(s=>`<tr>
+      <td>${s.step_no}</td><td>${s.artifact_no}</td><td>${esc(s.target_version)}</td>
+      <td><span class="badge ${esc(s.status)}">${esc(s.status)}</span></td>
+      <td class="muted">${s.result ? esc(s.result.message)+' xid='+esc(s.result.source_xid)+' lsn='+esc(s.result.source_wal_lsn) : '—'}</td>
+      <td>${s.status==='PENDING' && r.status==='ACTIVE' && s.step_no===next
+        ? `<button class="primary" onclick="submitStep('${esc(r.execution_id)}',${s.step_no})">提交第 ${s.step_no} 步</button>`
+        : ''}</td></tr>`).join('')}
+    </tbody></table>`;
+}
+async function loadRollout(){
+  const id = document.getElementById('ro-id').value.trim();
+  if (!id) return;
+  try { renderRollout(await getJSON('/api/rollouts/'+encodeURIComponent(id))); }
+  catch(e){ document.getElementById('ro-wrap').innerHTML='<div class="msg err">'+esc(e.message)+'</div>'; }
+}
+async function submitStep(id, stepNo){
+  try {
+    const r = await getJSON(`/api/rollouts/${encodeURIComponent(id)}/steps`, {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({step_no:stepNo})
+    });
+    renderRollout(r.rollout);
+    refreshLag(); refreshPoints();
+  } catch(e){
+    alert('第 '+stepNo+' 步未提交：\n'+e.message);
+    try { renderRollout(await getJSON('/api/rollouts/'+encodeURIComponent(id))); } catch(_) {}
+  }
+}
+
+addOp('insert'); addTarget(); addDep();
+refreshProgress(); refreshPoints(); refreshLag();
 setInterval(refreshProgress, 3000);
 setInterval(refreshPoints, 5000);
+setInterval(refreshLag, 3000);
 </script>
 </body>
 </html>

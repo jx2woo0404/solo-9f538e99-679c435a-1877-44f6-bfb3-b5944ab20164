@@ -19,6 +19,10 @@ class SourceError(Exception):
     pass
 
 
+class RolloutConflict(Exception):
+    """上线步骤核对发现源目录已偏离上一步预期（外部改动），必须中止。"""
+
+
 class SourceDB:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -95,6 +99,97 @@ class SourceDB:
                     raise SourceError(f"不支持的操作类型: {kind}")
         return {"inserted": inserted, "updated": updated, "deleted": deleted}
 
+    def apply_rollout_step(
+        self,
+        artifact_no: int,
+        target_version: str,
+        sha256: str,
+        involved_artifact_nos: list[int],
+        expected_rows: dict[int | str, dict[str, str]],
+    ) -> tuple[bool, dict[int, dict[str, str]], int, str]:
+        """执行上线单步：核对 → 行锁 → 更新，全部在一个源事务内原子完成。
+
+        expected_rows: {artifact_no: {"version","sha256"}}，上一步结束时
+        全部相关制品应有的样子。任一相关行缺失或版本/SHA 不符：
+        - 若当前制品恰好已是目标值且其余行仍符合预期 → 判定为「此前已生效」
+          （源事务已提交但进度未落盘/响应丢失后的重试），幂等补登；
+        - 否则回滚并抛 RolloutConflict，调用方必须中止执行号，不覆盖现值。
+
+        返回 (applied, observed, source_xid, source_wal_lsn)。
+        """
+        # JSON 键为字符串，统一转 int
+        expected = {int(k): v for k, v in expected_rows.items()}
+        with self.connect() as conn, conn.cursor() as cur:
+            # 1) 一次性锁住全部相关行（按编号排序，避免多事务交叉死锁）
+            cur.execute(
+                "SELECT artifact_no, service_name, version, sha256"
+                " FROM artifacts WHERE artifact_no = ANY(%s)"
+                " ORDER BY artifact_no FOR UPDATE",
+                (involved_artifact_nos,),
+            )
+            observed_rows = {row[0]: dict(zip(FIXED_COLUMNS, row))
+                             for row in cur.fetchall()}
+
+            missing = [n for n in involved_artifact_nos if n not in observed_rows]
+            mismatch: list[str] = []
+            for n, exp in expected.items():
+                cur_row = observed_rows.get(n)
+                if cur_row is None:
+                    continue  # 缺件统一在 missing 分支处理
+                if cur_row["version"] != exp["version"] or cur_row["sha256"] != exp["sha256"]:
+                    mismatch.append(
+                        f"制品 {n} 现值(version={cur_row['version']},"
+                        f" sha256={cur_row['sha256'][:12]}…) 与预期"
+                        f"(version={exp['version']},"
+                        f" sha256={exp['sha256'][:12]}…) 不符"
+                    )
+
+            target_row = observed_rows.get(artifact_no)
+            already_applied = (
+                target_row is not None
+                and target_row["version"] == target_version
+                and target_row["sha256"] == sha256
+            )
+
+            if missing:
+                raise RolloutConflict(
+                    "源目录已被普通 SQL 或其他网页操作改动，"
+                    "为避免覆盖现值，本执行号中止；已提交步骤保留。详情: 相关制品"
+                    "已从源目录消失: " + ",".join(map(str, missing))
+                )
+
+            if mismatch:
+                # 唯一允许的偏离：本步制品此前已更新到目标值（源事务已提交、
+                # 响应丢失/进度未落盘后的重试），且其余相关行仍完全符合预期。
+                other_mismatch = [m for m in mismatch if not m.startswith(f"制品 {artifact_no} ")]
+                if already_applied and not other_mismatch:
+                    pass  # 落入下方 already_applied 幂等分支
+                else:
+                    raise RolloutConflict(
+                        "源目录已被普通 SQL 或其他网页操作改动，"
+                        "为避免覆盖现值，本执行号中止；已提交步骤保留。详情: "
+                        + "；".join(mismatch)
+                    )
+
+            if already_applied:
+                applied = False  # 源库此前已生效，本次不重复 UPDATE
+            else:
+                cur.execute(
+                    "UPDATE artifacts SET version=%s, sha256=%s"
+                    " WHERE artifact_no=%s",
+                    (target_version, sha256, artifact_no),
+                )
+                if cur.rowcount == 0:
+                    # 理论上前面的锁查询已覆盖，防御性处理
+                    raise RolloutConflict(
+                        f"制品 {artifact_no} 在更新时已不存在"
+                    )
+                applied = True
+
+            cur.execute("SELECT txid_current(), pg_current_wal_lsn()::text")
+            source_xid, source_lsn = cur.fetchone()
+        return applied, observed_rows, int(source_xid), str(source_lsn)
+
     def list_artifacts(self) -> list[dict[str, Any]]:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
@@ -102,6 +197,15 @@ class SourceDB:
                 " FROM artifacts ORDER BY artifact_no"
             )
             return [dict(zip(FIXED_COLUMNS, row)) for row in cur.fetchall()]
+
+    def current_wal_lsn(self) -> str | None:
+        """源库当前 WAL 写入位置，用于展示捕获滞后。"""
+        try:
+            with self.connect() as conn, conn.cursor() as cur:
+                cur.execute("SELECT pg_current_wal_lsn()::text")
+                return str(cur.fetchone()[0])
+        except Exception:
+            return None
 
     # ------------------------------------------------------------- 复制槽
     def slot_exists(self, slot_name: str) -> bool:

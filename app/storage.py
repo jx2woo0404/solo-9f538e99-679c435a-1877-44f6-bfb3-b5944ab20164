@@ -299,6 +299,18 @@ class HistoryStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_captured_tip_lsn_num(self) -> int | None:
+        """已捕获历史的最末端 LSN（基线 LSN 与最近提交点 LSN 的较大者）。
+
+        网页用它与源库当前 WAL LSN 比较，提示捕获滞后；
+        滞后期间源目录与已捕获历史分开展示，绝不把未捕获更新写成历史。
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(commit_lsn_num) AS m FROM artifact_history"
+            ).fetchone()
+            return row["m"] if row and row["m"] is not None else None
+
     def get_history_of(self, artifact_no: int) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
